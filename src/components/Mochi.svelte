@@ -19,11 +19,13 @@
 
   let canvas: HTMLCanvasElement | null = $state(null);
   // `key` du $effect animation : wardrobe change → boucle recréée (outfit switché).
-  let wardrobeKey: OutfitId = $state(outfit ?? readOutfit());
+  let wardrobeKey: OutfitId = $state(readOutfit());
   const gaze = { x: 0, y: 0 };
-  const moodBox: { current: MochiMood } = { current: mood };
-  const sizeBox: { current: number } = { current: size };
-  const outfitBox: { current: OutfitId } = { current: outfit ?? readOutfit() };
+  // Snapshots mutables hors tracking (boucle canvas) : init neutre, sync
+  // en $effect ci-dessous avant le demarrage de l'animation.
+  const moodBox: { current: MochiMood } = $state({ current: "idle" });
+  const sizeBox: { current: number } = $state({ current: 48 });
+  const outfitBox: { current: OutfitId } = $state({ current: readOutfit() });
   const t0 = performance.now() / 1000;
   let engine: BotEngine | null = null;
 
@@ -123,7 +125,6 @@
   style:width="{size}px"
   style:height="{size}px"
   style:flex-shrink="0"
-  role="img"
   aria-label="Mochi ({mood})"
   onmousemove={(e) => {
     const r = e.currentTarget.getBoundingClientRect();

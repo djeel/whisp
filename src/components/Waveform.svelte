@@ -12,8 +12,9 @@
   let { level, status, bars = 120 }: Props = $props();
 
   let canvas: HTMLCanvasElement | null = $state(null);
-  // Statut courant hors tracking : la boucle rAF le lit sans réabonnement.
-  let statusBox: RecorderStatus = status;
+  // Snapshot mutable hors tracking : init neutre, sync en $effect avant
+  // le demarrage de la boucle rAF (pas de lecture de prop a l'init).
+  let statusBox: RecorderStatus = $state("idle");
 
   $effect(() => {
     statusBox = status;

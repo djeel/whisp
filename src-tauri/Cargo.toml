@@ -2,8 +2,8 @@
 name = "whisp"
 version = "0.1.5"
 authors = ["whisp"]
-edition = "2021"
-rust-version = "1.77"
+edition = "2024"
+rust-version = "1.85"
 default-run = "whisp"
 
 [lib]

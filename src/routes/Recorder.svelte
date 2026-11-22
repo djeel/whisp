@@ -48,8 +48,6 @@
   let message = $state<string | null>(null);
   let mini = $state(false);
   let showMochi = $state(false);
-  let partial = $state<string | null>(null);
-  void partial;
   let voiceQuestion = $state<string | null>(null);
   let agentActive = $state(false);
   let agentName = $state("omp");
@@ -432,16 +430,6 @@
           }
           message = s.message ?? null;
           if (s.mode) mode = s.mode;
-          if (s.status !== "recording") partial = null;
-        });
-        await sub("whisp://partial", (p) => {
-          const t =
-            typeof p === "string"
-              ? p
-              : typeof (p as Record<string, unknown> | null)?.text === "string"
-                ? ((p as Record<string, unknown>).text as string)
-                : null;
-          if (t && t.trim()) partial = t.trim();
         });
         await sub("whisp://auto-stop", () => {
           // Stop-auto VAD : même chemin que le raccourci, avec feedback.

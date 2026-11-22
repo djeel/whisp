@@ -187,6 +187,7 @@
      {#if msg}
        <span class="field-hint" role="status">{msg}</span>
      {/if}
+  </div>
 </section>
 
 <style>

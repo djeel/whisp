@@ -16,14 +16,15 @@
     children?: Snippet | undefined;
   } = $props();
 
-  const color =
+  const color = $derived(
     tone === "working"
       ? "var(--green)"
       : tone === "blocked"
         ? "var(--red)"
         : tone === "done"
           ? "var(--accent)"
-          : "var(--muted)";
+          : "var(--muted)",
+  );
 </script>
 
 {#if badge}
