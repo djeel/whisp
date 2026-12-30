@@ -24,8 +24,13 @@ export type TabId = "home" | "stats" | "app" | "apparence" | "agents";
 export type ThemePref = "system" | "dark" | "light";
 export type PopupPos = "top-center" | "center" | "bottom-center" | "cursor";
 export type SttModel = "small" | "medium" | "base";
-export type SttKind = "local" | "cloud_fish_audio";
+export type SttKind = "local" | "cloud_fish_audio" | "cloud_cohere";
 export type PopupSize = "S" | "M" | "L";
+
+export interface SoundAlike {
+  wrong: string;
+  right: string;
+}
 
 export interface BackendMode {
   id: string;
@@ -36,6 +41,8 @@ export interface BackendMode {
   llm: string;
   language: string;
   vocabulary?: string[];
+  sounds_like?: SoundAlike[];
+  vocab_boost?: string;
 }
 
 export interface AgentHookEntry {
@@ -122,7 +129,7 @@ export function truncate120(s: string): string {
 /** État Settings complet : 1 seul fetchAppConfig() au mount (single-flight),
  * queueConfig debounce 400 ms + flush explicite, migrations conservées. */
 export class SettingsStore {
-  tab = $state<TabId>(readStored("whisp:tab") === "stats" || readStored("whisp:tab") === "app" || readStored("whisp:tab") === "apparence" || readStored("whisp:tab") === "agents" ? (readStored("whisp:tab") as TabId) : "home");
+  tab = $state<TabId>(["stats", "app", "apparence", "agents"].includes(readStored("whisp:tab") ?? "") ? (readStored("whisp:tab") as TabId) : "home");
   refreshTick = $state(0);
   vocab = $state<string[]>(readJSON<string[]>("whisp:vocab", []));
   word = $state("");
@@ -134,6 +141,9 @@ export class SettingsStore {
   dictLang = $state<string>(readStored("whisp:dict-lang") ?? "fr");
   apiHint = $state<string | null>(null);
   hasKey = $state<boolean | null>(null);
+  cohereKey = $state("");
+  cohereHint = $state<string | null>(null);
+  hasCohereKey = $state<boolean | null>(null);
   activeMode = $state<string>(readStored("whisp:mode") ?? "Auto");
   backendModes = $state<BackendMode[] | null>(null);
   vocabMsg = $state<string | null>(null);
@@ -341,6 +351,13 @@ export class SettingsStore {
       })
       .catch(() => {
         if (this.live) this.hasKey = null;
+      });
+    invoke<boolean>("has_api_key", { provider: "cohere" })
+      .then((v) => {
+        if (this.live) this.hasCohereKey = v === true;
+      })
+      .catch(() => {
+        if (this.live) this.hasCohereKey = null;
       });
     invoke<AgentHookEntry[]>("agent_hook_status")
       .then((rows) => {
@@ -744,6 +761,34 @@ export class SettingsStore {
       })
       .catch(() => {
         this.apiHint = "Backend en cours : commande has_api_key indisponible.";
+      });
+  }
+
+  saveCohereKey(): void {
+    const key = this.cohereKey.trim();
+    if (!key) {
+      this.cohereHint = "Collez d'abord votre clé.";
+      return;
+    }
+    invoke("set_api_key", { provider: "cohere", key })
+      .then(() => {
+        this.hasCohereKey = true;
+        this.cohereKey = "";
+        this.cohereHint = "Clé enregistrée.";
+      })
+      .catch(() => {
+        this.cohereHint = "Backend en cours : commande set_api_key indisponible.";
+      });
+  }
+
+  testCohereKey(): void {
+    invoke<boolean>("has_api_key", { provider: "cohere" })
+      .then((v) => {
+        this.hasCohereKey = v === true;
+        this.cohereHint = v === true ? "Clé détectée (stockée côté backend)." : "Aucune clé stockée.";
+      })
+      .catch(() => {
+        this.cohereHint = "Backend en cours : commande has_api_key indisponible.";
       });
   }
 

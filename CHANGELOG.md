@@ -3,6 +3,11 @@
 ## Unreleased — Portage Apple (macOS + iOS cloud-only)
 
 ### Nouveau
+- Cohere Transcribe cloud (`cohere-transcribe-03-2026`, FR inclus) : 3e moteur par mode (`local`/`cloud_fish_audio`/`cloud_cohere`, `auto`→`fr`), clé keyring/`secret-tool`/`cohere.key` 600, UI Agents & Voix + Modes + MCP/socket `set_stt`.
+- Intégré en natif (pas d'onglet gadget) : vocabulaire par mode dans Modes, rétention dans Historique, série/streak dans Statistiques, section Studio (fichier + annotations) dans Dictation, modes par app dans Modes.
+- 11 outils MCP en plus (27 au total : vocab, historique, transcribe, app-modes, annotate) ; commandes socket + Tauri correspondantes.
+- Freeze : plus aucun spawn synchrone sur le chemin stop (`hyprctl` avec timeout + contourné sans règles par app).
+- HUD Hex : capsule toujours sombre, pastille + transcription live + chrono ; paste-last global `Ctrl+Alt+V` (configurable) ; recherche historique (grep déchiffré, UI + socket + MCP).
 - macOS Apple Silicon : presse-papiers/collage natifs (`pbcopy`/`pbpaste` + `Cmd+V` osascript), autostart LaunchAgent, TTS `afplay` en fallback, venv faster-whisper sous `~/Library/Application Support`, CI `macos-14` (check + tests + dmg unsigned) et release `dmg` aarch64.
 - iOS cloud-only (sandbox : aucun sous-processus) : `select_stt`/`select_llm` forcent Fish + LLM cloud, pas de tray/raccourcis/sockets/daemon, mode agent désactivé avec message clair ; build via `tauri ios` sur Mac signé (voir INSTALL.md).
 - Abstraction `os_paste` : pipeline Linux `wl-copy`/`wtype` inchangé, `secret-tool` Linux-only (Keychain natif via crate keyring sur macOS), boutons Hyprland masqués hors Linux.

@@ -325,3 +325,27 @@
     />
   </div>
 </section>
+
+<section class="panel" id="cfg-cohere">
+  <div class="card-head">
+    <h2>Cohere Transcribe</h2>
+    <p class="card-hint">Transcription cloud rapide, français inclus. Puis choisissez « Cohere » par mode dans Dictation → Modes.</p>
+  </div>
+  <div class="field-label">
+    <span>Clé Cohere{store.hasCohereKey === true ? " (configurée)" : store.hasCohereKey === false ? " (absente)" : ""}</span>
+    <div class="api-key-row">
+      <input
+        type="password"
+        value={store.cohereKey}
+        oninput={(e) => { store.cohereKey = e.currentTarget.value; }}
+        placeholder="Coller la clé Cohere…"
+        aria-label="Clé API Cohere"
+        autocomplete="off"
+        spellcheck={false}
+      />
+      <Button variant="primary" onclick={() => store.saveCohereKey()}>Enregistrer</Button>
+      <Button onclick={() => store.testCohereKey()}>Tester</Button>
+    </div>
+    {#if store.cohereHint}<span class="field-hint">{store.cohereHint}</span>{/if}
+  </div>
+</section>

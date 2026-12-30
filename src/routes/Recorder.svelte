@@ -55,9 +55,13 @@
   let agentStopping = $state(false);
   let agentOutput = $state<string | null>(null);
   let approvals: Approval[] = $state([]);
-
   const level = { current: 0 };
-  let cardEl = $state<HTMLDivElement | null>(null);
+  // HUD façon Hex : aperçu live (whisp://partial) + chrono.
+  let partial = $state<string | null>(null);
+  let elapsed = $state(0);
+  let elapsedId = 0;
+  const startedAt = Date.now();
+  let cardEl: HTMLDivElement | null = $state(null);
   let statusCur: RecorderStatus = "recording";
   const isAgent = $derived(mode.toLowerCase() === "agent");
   // Basename du dossier cible agent (hint état vide) : `~/Projets/foo/` → `foo`.
@@ -408,6 +412,11 @@
         await sub("whisp://level", (p) => {
           level.current = parseLevel(p);
         });
+        await sub("whisp://partial", (p) => {
+          const q = p as Record<string, unknown> | null;
+          const t = q && typeof q === "object" ? String(q.text ?? "") : "";
+          if (t.trim()) partial = t.trim();
+        });
         await sub("whisp://state", (p) => {
           const s = parseState(p);
           const prev = statusCur;
@@ -478,7 +487,9 @@
     })();
 
     playCue("start");
-
+    elapsedId = window.setInterval(() => {
+      if (statusCur === "recording") elapsed = Math.floor((Date.now() - startedAt) / 1000);
+    }, 500);
     // Preview navigateur hors Tauri.
     let previewId = 0;
     if (!isTauri()) {
@@ -528,6 +539,7 @@
       cancelled = true;
       window.clearTimeout(doneTimer);
       window.clearInterval(previewId);
+      window.clearInterval(elapsedId);
       window.removeEventListener("keydown", onKey);
       if (offCaelestia) offCaelestia();
       for (const u of unlistens) u();
@@ -557,6 +569,13 @@
       </button>
       <div class="wave-wrap">
         <Waveform {level} {status} />
+      </div>
+      <div class="recorder-preview" aria-live="polite">
+        <Dot tone={status === "recording" ? "working" : status === "processing" ? "blocked" : status === "done" ? "done" : "blocked"} pulse={status === "recording"} />
+        <span class="recorder-preview-text" title={partial ?? message ?? undefined}>
+          {partial ?? message ?? (status === "recording" ? "Parlez…" : status === "processing" ? "Transcription…" : "")}
+        </span>
+        {#if status === "recording"}<span class="recorder-clock">{elapsed}s</span>{/if}
       </div>
       {#if mode.toLowerCase() === "voice" && voiceQuestion}
         <p class="recorder-voice-q" aria-live="polite" title={voiceQuestion}>

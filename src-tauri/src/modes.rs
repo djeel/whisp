@@ -13,6 +13,7 @@ use std::collections::HashMap;
 pub enum SttKind {
     Local,
     CloudFishAudio,
+    CloudCohere,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,33 @@ pub struct Mode {
     pub language: String,
     #[serde(default)]
     pub vocabulary: Vec<String>,
+    /// Sosies connus (max 16 par terme à l'import).
+    #[serde(default)]
+    pub sounds_like: Vec<SoundAlike>,
+    /// Renfort du biais vocabulaire.
+    #[serde(default)]
+    pub vocab_boost: VocabBoost,
+}
+
+/// Niveau de renfort du vocabulaire (façon Hex : Off/Light/Normal/Strong).
+/// Pilote la force du biais : consigne prompt (Light+) et correction
+/// post-pass des sosies (Normal+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VocabBoost {
+    Off,
+    Light,
+    #[default]
+    Normal,
+    Strong,
+}
+
+/// Paire sosie → terme exact (Hex `sounds-like`) : quand le STT écrit
+/// `wrong`, le post-pass restaure `right`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoundAlike {
+    pub wrong: String,
+    pub right: String,
 }
 
 impl Mode {
@@ -60,6 +88,8 @@ impl Mode {
             llm,
             language: language.to_string(),
             vocabulary: Vec::new(),
+            sounds_like: Vec::new(),
+            vocab_boost: VocabBoost::Normal,
         }
     }
 }
@@ -200,19 +230,153 @@ fn validate_mode(mode: &Mode) -> Result<(), String> {
     if mode.label.trim().is_empty() {
         return Err("mode label is empty".to_string());
     }
+    if mode.vocabulary.len() > MAX_VOCAB_TERMS {
+        return Err(format!("vocabulary exceeds {MAX_VOCAB_TERMS} terms"));
+    }
+    if mode.vocabulary.iter().any(|t| t.len() > MAX_VOCAB_TERM_LEN) {
+        return Err(format!("vocabulary term exceeds {MAX_VOCAB_TERM_LEN} chars"));
+    }
     Ok(())
 }
 
+/// Limites façon Hex : 500 termes max, 64 caractères max, 16 sosies max.
+pub const MAX_VOCAB_TERMS: usize = 500;
+pub const MAX_VOCAB_TERM_LEN: usize = 64;
+pub const MAX_SOUNDS_LIKE_PER_TERM: usize = 16;
+
 /// Apply the per-mode extra vocabulary: append missing terms to the prompt
 /// so the LLM keeps spellings, plus return them for post-fixes.
+/// Le boost module la consigne (Off = rien, Strong = insistance).
 pub fn vocabulary_hint(mode: &Mode) -> String {
-    if mode.vocabulary.is_empty() {
+    if mode.vocab_boost == VocabBoost::Off || mode.vocabulary.is_empty() {
         return String::new();
     }
-    format!(
+    let mut out = format!(
         " Domain terms (keep exact spelling): {}.",
         mode.vocabulary.join(", ")
-    )
+    );
+    if !mode.sounds_like.is_empty() {
+        let pairs: Vec<String> = mode
+            .sounds_like
+            .iter()
+            .map(|s| format!("\"{}\"→\"{}\"", s.wrong, s.right))
+            .collect();
+        out.push_str(&format!(" Known mishearings to fix: {}.", pairs.join(", ")));
+    }
+    if mode.vocab_boost == VocabBoost::Strong {
+        out.push_str(" These spellings are mandatory, never alter them.");
+    }
+    out
+}
+
+/// Post-pass façon Hex (actif en Normal/Strong) : restaure les termes exacts
+/// quand le STT a écrit un sosie connu. Remplacement par mot entier,
+/// insensible à la casse, ponctuation préservée.
+pub fn apply_vocabulary(mode: &Mode, text: &str) -> String {
+    if mode.vocab_boost == VocabBoost::Off
+        || mode.vocab_boost == VocabBoost::Light
+        || mode.sounds_like.is_empty()
+    {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for s in &mode.sounds_like {
+        out = replace_word_ci(&out, &s.wrong, &s.right);
+    }
+    out
+}
+
+fn replace_word_ci(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower = haystack.to_lowercase();
+    let key = needle.to_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find(&key) {
+        let start = i + pos;
+        let end = start + key.len();
+        let before_ok = start == 0
+            || !lower[..start].chars().last().is_some_and(char::is_alphanumeric);
+        let after_ok = end >= lower.len()
+            || !lower[end..].chars().next().is_some_and(char::is_alphanumeric);
+        if before_ok && after_ok {
+            out.push_str(&haystack[i..start]);
+            out.push_str(replacement);
+        } else {
+            out.push_str(&haystack[i..end]);
+        }
+        i = end;
+    }
+    out.push_str(&haystack[i..]);
+    out
+}
+
+/// Exporte le vocabulaire d'un mode en CSV `.hexwords`-compatible :
+/// `terme` ou `terme,alias1|alias2` (alias = sosies connus du STT).
+pub fn export_vocabulary_csv(mode: &Mode) -> String {
+    let mut aliases: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for s in &mode.sounds_like {
+        aliases.entry(s.right.as_str()).or_default().push(s.wrong.as_str());
+    }
+    mode.vocabulary
+        .iter()
+        .map(|t| match aliases.get(t.as_str()) {
+            Some(a) if !a.is_empty() => format!("{},{}", t, a.join("|")),
+            _ => t.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Importe un CSV vocabulaire dans un mode (fusion + dédupe, plafonds Hex).
+/// Lignes `terme` ou `terme,alias1|alias2`. Retourne le mode sauvegardé.
+pub fn import_vocabulary_csv(id: &str, csv: &str) -> Result<Mode, String> {
+    let mut mode = get_mode(id).ok_or_else(|| format!("unknown mode '{id}'"))?;
+    for raw_line in csv.lines() {
+        let line = raw_line.trim().trim_matches('"');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, ',');
+        let term = parts.next().unwrap_or("").trim().trim_matches('"');
+        if term.is_empty() || term.len() > MAX_VOCAB_TERM_LEN {
+            continue;
+        }
+        if !mode.vocabulary.iter().any(|t| t.eq_ignore_ascii_case(term)) {
+            if mode.vocabulary.len() >= MAX_VOCAB_TERMS {
+                break;
+            }
+            mode.vocabulary.push(term.to_string());
+        }
+        if let Some(alias_part) = parts.next() {
+            for alias in alias_part.split('|').map(str::trim).map(|a| a.trim_matches('"')) {
+                if alias.is_empty()
+                    || mode
+                        .sounds_like
+                        .iter()
+                        .any(|s| s.right.eq_ignore_ascii_case(term) && s.wrong.eq_ignore_ascii_case(alias))
+                {
+                    continue;
+                }
+                if mode
+                    .sounds_like
+                    .iter()
+                    .filter(|s| s.right.eq_ignore_ascii_case(term))
+                    .count()
+                    >= MAX_SOUNDS_LIKE_PER_TERM
+                {
+                    break;
+                }
+                mode.sounds_like.push(SoundAlike {
+                    wrong: alias.to_string(),
+                    right: term.to_string(),
+                });
+            }
+        }
+    }
+    upsert_custom_mode(mode)
 }
 
 #[cfg(test)]

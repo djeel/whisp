@@ -12,8 +12,11 @@
 //!   to the one-shot inline sidecar if the daemon cannot start.
 //! - [`CloudFishAudio`]: `POST https://api.fish.audio/v1/asr` with header
 //!   `model: transcribe-1-pro`, key read from the OS keyring.
+//! - [`CloudCohere`]: `POST https://api.cohere.com/v2/audio/transcriptions`
+//!   (`model: cohere-transcribe-03-2026`, explicit `language`, 2B Conformer,
+//!   14 languages incl. French). Key read from the OS keyring, same ladder
+//!   as Fish (keyring → `secret-tool` Linux → `cohere.key` 600).
 //! - [`select_stt`]: local by default, cloud when the mode demands it.
-
 use std::io::{Read, Write};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -24,8 +27,11 @@ use crate::audio::encode_wav_16k_mono;
 use crate::modes::SttKind;
 
 const FISH_ASR_URL: &str = "https://api.fish.audio/v1/asr";
+const COHERE_ASR_URL: &str = "https://api.cohere.com/v2/audio/transcriptions";
+const COHERE_ASR_MODEL: &str = "cohere-transcribe-03-2026";
 const KEYRING_SERVICE: &str = "whisp";
 const KEYRING_FISH_USER: &str = "fish_audio";
+const KEYRING_COHERE_USER: &str = "cohere";
 
 /// Inline Python sidecar (one-shot fallback when the daemon is unavailable):
 /// reads a 16 kHz mono WAV path, prints transcript.
@@ -474,6 +480,11 @@ fn fish_key_file() -> std::path::PathBuf {
 /// macOS/iOS use the keyring crate natively (Keychain) — no CLI fallback.
 #[cfg(target_os = "linux")]
 fn secret_tool_get() -> Option<String> {
+    secret_tool_get_for(KEYRING_FISH_USER)
+}
+
+#[cfg(target_os = "linux")]
+fn secret_tool_get_for(account: &str) -> Option<String> {
     // Contourne le crate keyring défectueux via le CLI libsecret (si présent).
     // `timeout 3` évite de figer stop/transcribe si le daemon secret est pendu.
     let out = std::process::Command::new("timeout")
@@ -484,7 +495,7 @@ fn secret_tool_get() -> Option<String> {
             "service",
             KEYRING_SERVICE,
             "account",
-            KEYRING_FISH_USER,
+            account,
         ])
         .output()
         .ok()?;
@@ -499,6 +510,11 @@ fn secret_tool_get() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn secret_tool_set(key: &str) -> bool {
+    secret_tool_set_for(KEYRING_FISH_USER, key)
+}
+
+#[cfg(target_os = "linux")]
+fn secret_tool_set_for(account: &str, key: &str) -> bool {
     use std::io::Write;
     // secret-tool lit le secret sur stdin.
     let child = std::process::Command::new("timeout")
@@ -506,11 +522,11 @@ fn secret_tool_set(key: &str) -> bool {
             "3",
             "secret-tool",
             "store",
-            "--label=whisp fish_audio",
+            &format!("--label=whisp {account}"),
             "service",
             KEYRING_SERVICE,
             "account",
-            KEYRING_FISH_USER,
+            account,
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -652,6 +668,135 @@ impl Stt for CloudFishAudio {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Cloud: Cohere Transcribe
+// ---------------------------------------------------------------------------
+
+fn cohere_key_file() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                .join(".config")
+        })
+        .join("whisp/cohere.key")
+}
+
+/// Same ladder as Fish: OS keyring → `secret-tool` (Linux only, the keyring
+/// crate is broken there) → mode-600 file fallback.
+pub fn cohere_api_key() -> Option<String> {
+    if let Some(k) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_COHERE_USER)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+    {
+        return Some(k);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(k) = secret_tool_get_for(KEYRING_COHERE_USER) {
+        return Some(k);
+    }
+    std::fs::read_to_string(cohere_key_file())
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
+pub fn set_cohere_api_key(key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("empty key".to_string());
+    }
+    if keyring::Entry::new(KEYRING_SERVICE, KEYRING_COHERE_USER)
+        .and_then(|e| e.set_password(key).map_err(|_| keyring::Error::NoEntry))
+        .is_ok()
+    {
+        if keyring::Entry::new(KEYRING_SERVICE, KEYRING_COHERE_USER)
+            .ok()
+            .and_then(|e| e.get_password().ok())
+            .is_none()
+        {
+            write_cohere_key_file(key)?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if secret_tool_set_for(KEYRING_COHERE_USER, key) && secret_tool_get_for(KEYRING_COHERE_USER).is_some() {
+        let _ = std::fs::remove_file(cohere_key_file());
+        return Ok(());
+    }
+    write_cohere_key_file(key)
+}
+
+fn write_cohere_key_file(key: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = cohere_key_file();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("config dir: {e}"))?;
+    }
+    std::fs::write(&path, key).map_err(|e| format!("write key file: {e}"))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod key file: {e}"))?;
+    Ok(())
+}
+
+/// Cloud STT via Cohere Transcribe (`cohere-transcribe-03-2026`, 2B Conformer,
+/// 14 languages incl. French). `language` is REQUIRED by the API: `auto` and
+/// empty resolve to `fr` (whisp default) — never sent blank.
+pub struct CloudCohere {
+    pub client: reqwest::blocking::Client,
+}
+
+impl Default for CloudCohere {
+    fn default() -> Self {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        Self { client }
+    }
+}
+
+impl Stt for CloudCohere {
+    fn transcribe(&self, pcm: &[f32], language: &str) -> Result<Transcription, String> {
+        let key = cohere_api_key().ok_or_else(|| "cohere key not configured".to_string())?;
+        let lang = match language {
+            "" | "auto" => "fr",
+            l => l,
+        };
+        let wav = encode_wav_16k_mono(pcm);
+        let part = reqwest::blocking::multipart::Part::bytes(wav)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| format!("multipart: {e}"))?;
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("model", COHERE_ASR_MODEL)
+            .text("language", lang.to_string())
+            .part("file", part);
+        let resp: serde_json::Value = self
+            .client
+            .post(COHERE_ASR_URL)
+            .header("Authorization", format!("Bearer {key}"))
+            .multipart(form)
+            .send()
+            .map_err(|e| format!("cohere request: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("cohere status: {e}"))?
+            .json()
+            .map_err(|e| format!("cohere decode: {e}"))?;
+        Ok(Transcription {
+            text: resp
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            language: lang.to_string(),
+            engine: format!("cohere:{COHERE_ASR_MODEL}"),
+        })
+    }
+}
+
 /// Strip Fish Audio markup: `<|speaker:N|>` diarization markers and
 /// `[emotion / event cues]` — clean prose for the LLM and the paste.
 pub fn clean_fish_text(raw: &str) -> String {
@@ -718,6 +863,7 @@ pub fn clean_fish_text(raw: &str) -> String {
 pub enum SelectedStt {
     Local(LocalFasterWhisper),
     Cloud(CloudFishAudio),
+    Cohere(CloudCohere),
 }
 
 impl Stt for SelectedStt {
@@ -725,16 +871,20 @@ impl Stt for SelectedStt {
         match self {
             SelectedStt::Local(l) => l.transcribe(pcm, language),
             SelectedStt::Cloud(c) => c.transcribe(pcm, language),
+            SelectedStt::Cohere(c) => c.transcribe(pcm, language),
         }
     }
 }
 
 pub fn select_stt(kind: SttKind) -> SelectedStt {
     // iOS cannot spawn the Python faster-whisper sidecar (no subprocesses
-    // in the sandbox): cloud-only. Without a Fish key the cloud engine
+    // in the sandbox): cloud-only. Without a key the cloud engine
     // reports the missing key clearly at transcribe time.
     #[cfg(target_os = "ios")]
     {
+        if cohere_api_key().is_some() {
+            return SelectedStt::Cohere(CloudCohere::default());
+        }
         return SelectedStt::Cloud(CloudFishAudio::default());
     }
     match kind {
@@ -742,6 +892,13 @@ pub fn select_stt(kind: SttKind) -> SelectedStt {
         SttKind::CloudFishAudio => {
             if fish_api_key().is_some() {
                 SelectedStt::Cloud(CloudFishAudio::default())
+            } else {
+                SelectedStt::Local(LocalFasterWhisper::default())
+            }
+        }
+        SttKind::CloudCohere => {
+            if cohere_api_key().is_some() {
+                SelectedStt::Cohere(CloudCohere::default())
             } else {
                 SelectedStt::Local(LocalFasterWhisper::default())
             }

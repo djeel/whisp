@@ -108,15 +108,43 @@ kbd {
 
 .recorder-card {
   width: min(720px, 100%);
-  background: var(--bg-card);
-  border-radius: var(--radius-card);
+  /* HUD façon Hex : toujours sombre, coquille radius 14, hairline border. */
+  color-scheme: dark;
+  background: #16161a;
+  color: #f2f2f4;
+  border-radius: 14px;
   overflow: hidden;
-  /* Flush card: no outer border ring, soft contained shadow only. */
-  border: none;
+  border: 1px solid rgba(255, 255, 255, 0.09);
   outline: none;
-  box-shadow: none;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
   transition: width 0.18s ease, background-color 0.2s ease, box-shadow 0.25s ease;
   animation: card-in 0.18s ease;
+}
+
+.recorder-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 10px;
+  min-height: 20px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.recorder-preview-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #c9c9d1;
+}
+
+.recorder-clock {
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.55);
+  flex-shrink: 0;
 }
 
 @keyframes card-in {
@@ -443,9 +471,10 @@ kbd {
   height: 100vh;
   overflow-y: auto;
   z-index: 10;
-  background: var(--bg-card);
-  border-right: 1px solid var(--line);
-  padding: 0 14px 14px;
+  /* Hex : sidebar sur fond profond, pas de carte, pas de bordure. */
+  background: transparent;
+  border-right: none;
+  padding: 12px 14px 14px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -501,12 +530,24 @@ kbd {
   min-width: 0;
   min-height: 0;
   margin-left: 268px;
-  padding: 24px;
-  padding-bottom: 64px;
+  padding: 24px 24px 64px;
   max-width: 880px;
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+/* Hex : une ligne de réglage = 48px, centrée, hover seulement sur le contrôle. */
+.mode-row,
+.check-row,
+li.row.shortcut,
+.recent li {
+  min-height: 48px;
+}
+
+.mode-row,
+.recent li {
+  align-items: center;
 }
 
 @media (max-width: 720px) {
@@ -1184,6 +1225,7 @@ input[type="range"] {
 .stat-value {
   font-size: 22px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

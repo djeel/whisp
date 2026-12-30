@@ -231,6 +231,10 @@ pub fn pick_input_device(host: &cpal::Host) -> Result<cpal::Device, String> {
 /// Resampled 16 kHz mono is pushed into the handle's ring; RMS levels are
 /// emitted on `whisp://level` at most every 100 ms when `emit_levels`.
 pub fn spawn_session(app: tauri::AppHandle, emit_levels: bool) -> Result<RecordingHandle, String> {
+    spawn_session_inner(app, emit_levels)
+}
+
+fn spawn_session_inner(app: tauri::AppHandle, emit_levels: bool) -> Result<RecordingHandle, String> {
     let ring: Arc<Mutex<HeapRb<f32>>> = Arc::new(Mutex::new(HeapRb::new(RING_CAPACITY)));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();

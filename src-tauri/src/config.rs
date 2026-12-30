@@ -109,6 +109,9 @@ pub struct AppConfig {
     /// Raccourci cycle de mode, format `control+alt+M`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotkey_cycle_mode: Option<String>,
+    /// Re-colle la dernière dictée (Hex paste-last), format `control+alt+V`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey_paste_last: Option<String>,
     /// Position mémorisée de la popup "x,y" logiques (drag utilisateur).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popup_xy: Option<String>,
@@ -236,6 +239,7 @@ pub fn set(
     hotkey_toggle: Option<String>,
     hotkey_push_to_talk: Option<String>,
     hotkey_cycle_mode: Option<String>,
+    hotkey_paste_last: Option<String>,
     auto_stop: Option<bool>,
     auto_stop_silence_ms: Option<u64>,
 ) -> Result<(), String> {
@@ -391,6 +395,9 @@ pub fn set(
     }
     if hotkey_cycle_mode.is_some() {
         cfg.hotkey_cycle_mode = hotkey_cycle_mode;
+    }
+    if hotkey_paste_last.is_some() {
+        cfg.hotkey_paste_last = hotkey_paste_last;
     }
     // Écriture atomique : tmp + rename (jamais de JSON à moitié écrit,
     // même en cas de kill pendant le write).
@@ -583,11 +590,16 @@ mod tests {
             std::env::temp_dir().join(format!("whisp-cfg-test-{}-{}", std::process::id(), id));
         let _ = std::fs::create_dir_all(&dir);
         let prev = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        // Tests mono-threadés ici (TEST_ENV_LOCK) : pas de course d'env.
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &dir);
+        }
         f();
-        match prev {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -598,6 +610,7 @@ mod tests {
     fn set_popup_pos(v: String) -> Result<(), String> {
         set(
             Some(v),
+            None,
             None,
             None,
             None,
@@ -663,6 +676,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
     }
     fn set_language_fr() -> Result<(), String> {
@@ -671,6 +685,7 @@ mod tests {
             None,
             None,
             Some("fr".to_string()),
+            None,
             None,
             None,
             None,
@@ -733,6 +748,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
     }
     fn set_accent(source: Option<&str>, custom: Option<&str>) -> Result<(), String> {
@@ -763,6 +779,7 @@ mod tests {
             None,
             source.map(|s| s.to_string()),
             custom.map(|s| s.to_string()),
+            None,
             None,
             None,
             None,
@@ -890,11 +907,13 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(true),
             Some(499),
         );
         assert!(bad_lo.is_err());
         let bad_hi = set(
+            None,
             None,
             None,
             None,
@@ -962,6 +981,7 @@ mod tests {
                 None,
                 None,
                 None,
+            None,
                 Some(false),
                 Some(2000),
             );

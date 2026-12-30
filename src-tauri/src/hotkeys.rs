@@ -14,11 +14,14 @@ pub enum HotkeyAction {
     PushToTalkPressed,
     PushToTalkReleased,
     CycleMode,
+    PasteLast,
 }
 
 pub const DEFAULT_TOGGLE: &str = "alt+Space";
 pub const DEFAULT_PUSH_TO_TALK: &str = "control+alt+Space";
 pub const DEFAULT_CYCLE_MODE: &str = "control+alt+M";
+/// Re-colle la dernière dictée (Hex : paste-last). Famille `control+alt`.
+pub const DEFAULT_PASTE_LAST: &str = "control+alt+V";
 
 /// Parse `alt+Space` / `control+shift+X` into a Tauri Shortcut.
 /// Accepts `ctrl`/`control`, `alt`/`option`, `shift`, `super`/`meta`/`cmd`,
@@ -62,6 +65,13 @@ pub fn cycle_mode_shortcut() -> tauri_plugin_global_shortcut::Shortcut {
     configured_or_default(crate::config::load().hotkey_cycle_mode, DEFAULT_CYCLE_MODE)
 }
 
+pub fn paste_last_shortcut() -> tauri_plugin_global_shortcut::Shortcut {
+    configured_or_default(
+        crate::config::load().hotkey_paste_last,
+        DEFAULT_PASTE_LAST,
+    )
+}
+
 /// Map a triggered shortcut + press state to an action.
 pub fn match_action(
     shortcut: &tauri_plugin_global_shortcut::Shortcut,
@@ -88,6 +98,13 @@ pub fn match_action(
             None
         };
     }
+    if *shortcut == paste_last_shortcut() {
+        return if pressed {
+            Some(HotkeyAction::PasteLast)
+        } else {
+            None
+        };
+    }
     None
 }
 
@@ -100,6 +117,7 @@ pub fn register_all(app: &tauri::AppHandle) -> Result<(), String> {
         toggle_shortcut(),
         push_to_talk_shortcut(),
         cycle_mode_shortcut(),
+        paste_last_shortcut(),
     ] {
         if let Err(e) = app.global_shortcut().register(sc) {
             errors.push(format!("{sc}: {e}"));
@@ -138,7 +156,7 @@ pub fn pretty(raw: &str) -> String {
         .join(" + ")
 }
 /// Current shortcuts as stored (raw strings, defaults when unset).
-pub fn current() -> (String, String, String) {
+pub fn current() -> (String, String, String, String) {
     let cfg = crate::config::load();
     (
         cfg.hotkey_toggle
@@ -150,6 +168,9 @@ pub fn current() -> (String, String, String) {
         cfg.hotkey_cycle_mode
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_CYCLE_MODE.to_string()),
+        cfg.hotkey_paste_last
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_PASTE_LAST.to_string()),
     )
 }
 

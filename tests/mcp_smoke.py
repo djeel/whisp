@@ -18,6 +18,10 @@ EXPECTED_TOOLS = {
     "whisp_cancel", "whisp_set_mode", "whisp_list_modes", "whisp_list_mics",
     "whisp_get_config", "whisp_history", "whisp_repaste", "whisp_undo_paste",
     "whisp_health", "whisp_set_config", "whisp_set_stt", "whisp_chat",
+    "whisp_vocab_import", "whisp_vocab_export", "whisp_vocab_boost",
+    "whisp_history_retention", "whisp_history_prune", "whisp_history_clear",
+    "whisp_history_stats", "whisp_transcribe_file", "whisp_app_modes",
+    "whisp_app_mode_set", "whisp_annotate",
 }
 
 

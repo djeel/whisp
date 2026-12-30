@@ -758,6 +758,8 @@ mod tests {
             llm: LlmKind::OllamaLocal,
             language: "auto".into(),
             vocabulary: vec!["whisp".into()],
+            sounds_like: Vec::new(),
+            vocab_boost: crate::modes::VocabBoost::Normal,
         }
     }
 

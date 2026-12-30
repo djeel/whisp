@@ -304,6 +304,210 @@ pub fn delete(id: &str) -> Result<(), String> {
     }
 }
 
+/// Supprime les entrées plus vieilles que `cutoff_ts` (0 = tout garde rien :
+/// `off`). WAV associés supprimés. Retourne le nombre d'entrées supprimées.
+/// Façon Hex : plafonds 10 000 entrées / 16 Mio audio appliqués ensuite.
+pub fn prune_before(cutoff_ts: i64, enforce_caps: bool) -> Result<usize, String> {
+    let conn = connect()?;
+    let mut stmt = conn
+        .prepare("SELECT id, audio_path FROM history WHERE timestamp < ?1")
+        .map_err(|e| format!("prune history: {e}"))?;
+    let condemned: Vec<(String, Option<String>)> = stmt
+        .query_map(params![cutoff_ts], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
+        })
+        .map_err(|e| format!("prune history: {e}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("prune history: {e}"))?;
+    drop(stmt);
+    let mut removed = 0usize;
+    for (id, wav) in condemned {
+        conn.execute("DELETE FROM history WHERE id = ?1", params![id])
+            .map_err(|e| format!("prune history: {e}"))?;
+        if let Some(path) = wav {
+            let _ = std::fs::remove_file(path);
+        }
+        removed += 1;
+    }
+    if enforce_caps {
+        removed += enforce_caps_inner(&conn)?;
+    }
+    Ok(removed)
+}
+
+const MAX_HISTORY_ENTRIES: i64 = 10_000;
+const MAX_AUDIO_BYTES: u64 = 16 * 1024 * 1024;
+
+fn enforce_caps_inner(conn: &rusqlite::Connection) -> Result<usize, String> {
+    // Trop d'entrées : supprime les plus vieilles au-delà du plafond.
+    let over: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) - ?1 FROM history",
+            params![MAX_HISTORY_ENTRIES],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("prune caps: {e}"))?;
+    let mut removed = 0usize;
+    if over > 0 {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, audio_path FROM history ORDER BY timestamp ASC LIMIT ?1",
+            )
+            .map_err(|e| format!("prune caps: {e}"))?;
+        let condemned: Vec<(String, Option<String>)> = stmt
+            .query_map(params![over], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|e| format!("prune caps: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("prune caps: {e}"))?;
+        drop(stmt);
+        for (id, wav) in condemned {
+            conn.execute("DELETE FROM history WHERE id = ?1", params![id])
+                .map_err(|e| format!("prune caps: {e}"))?;
+            if let Some(path) = wav {
+                let _ = std::fs::remove_file(path);
+            }
+            removed += 1;
+        }
+    }
+    // Trop d'audio : supprime les WAV les plus vieux (lignes gardées).
+    let mut stmt = conn
+        .prepare("SELECT id, audio_path FROM history WHERE audio_path IS NOT NULL ORDER BY timestamp ASC")
+        .map_err(|e| format!("prune audio: {e}"))?;
+    let wavs: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| format!("prune audio: {e}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("prune audio: {e}"))?;
+    drop(stmt);
+    let mut total: u64 = wavs
+        .iter()
+        .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    for (id, path) in wavs {
+        if total <= MAX_AUDIO_BYTES {
+            break;
+        }
+        if let Ok(m) = std::fs::metadata(&path) {
+            let _ = std::fs::remove_file(&path);
+            total = total.saturating_sub(m.len());
+            conn.execute(
+                "UPDATE history SET audio_path = NULL WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("prune audio: {e}"))?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Vide tout l'historique : les WAV partent en corbeille
+/// (`~/.local/share/whisp/trash/`, façon Hex Trash, jamais `rm` sec).
+pub fn clear_to_trash() -> Result<usize, String> {
+    let entries = list(u32::MAX)?;
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let trash = dirs::data_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("whisp/trash");
+    std::fs::create_dir_all(&trash).map_err(|e| format!("mkdir trash: {e}"))?;
+    let conn = connect()?;
+    for e in &entries {
+        if let Some(path) = &e.audio_path {
+            let src = std::path::Path::new(path);
+            if src.exists() {
+                let dest = trash.join(format!("{}.wav", e.id));
+                let _ = std::fs::rename(src, dest);
+            }
+        }
+    }
+    let n = conn
+        .execute("DELETE FROM history", [])
+        .map_err(|e| format!("clear history: {e}"))?;
+    Ok(n)
+}
+
+/// Stats étendues façon Hex : série de jours (14 j), top modes, streak.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryExtStats {
+    pub per_day: Vec<DayCount>,
+    pub top_modes: Vec<ModeCount>,
+    pub streak_days: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DayCount {
+    pub day: String,
+    pub count: u32,
+    pub words: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModeCount {
+    pub mode: String,
+    pub count: u32,
+}
+
+pub fn ext_stats() -> Result<HistoryExtStats, String> {
+    use std::collections::{BTreeMap, HashMap};
+    let entries = list(u32::MAX)?;
+    let mut per_day: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut modes: HashMap<String, u32> = HashMap::new();
+    for e in &entries {
+        let day = chrono::DateTime::from_timestamp(e.timestamp, 0)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let words = e.text_final.split_whitespace().count() as u32;
+        let slot = per_day.entry(day).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 += words;
+        *modes.entry(e.mode.clone()).or_insert(0) += 1;
+    }
+    // Streak : jours consécutifs jusqu'à aujourd'hui/hier.
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let mut streak = 0u32;
+    let mut cursor = chrono::Utc::now().timestamp();
+    // Tolère un jour manquant (aujourd'hui pas encore dicté).
+    if !per_day.contains_key(&today) {
+        cursor -= 86_400;
+    }
+    loop {
+        let day = chrono::DateTime::from_timestamp(cursor, 0)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        if per_day.contains_key(&day) {
+            streak += 1;
+            cursor -= 86_400;
+        } else {
+            break;
+        }
+    }
+    let mut per_day_vec: Vec<DayCount> = per_day
+        .into_iter()
+        .map(|(day, (count, words))| DayCount { day, count, words })
+        .collect();
+    // BTreeMap = ordre croissant : garde les 14 derniers jours.
+    if per_day_vec.len() > 14 {
+        per_day_vec.drain(..per_day_vec.len() - 14);
+    }
+    let mut top_modes: Vec<ModeCount> = modes
+        .into_iter()
+        .map(|(mode, count)| ModeCount { mode, count })
+        .collect();
+    top_modes.sort_by(|a, b| b.count.cmp(&a.count));
+    top_modes.truncate(10);
+    Ok(HistoryExtStats {
+        per_day: per_day_vec,
+        top_modes,
+        streak_days: streak,
+    })
+}
+
 /// Replace `text_final` (used by reprocess with another mode/LLM).
 pub fn update_final(id: &str, text_final: &str) -> Result<HistoryEntry, String> {
     let conn = connect()?;

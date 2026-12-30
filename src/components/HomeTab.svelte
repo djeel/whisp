@@ -8,6 +8,7 @@
   import VocabTab from "./VocabTab.svelte";
   import HistoryTab from "./HistoryTab.svelte";
   import HealthTab from "./HealthTab.svelte";
+  import StudioSection from "./StudioSection.svelte";
 
   let { store, goTab }: { store: SettingsStore; goTab: (t: TabId) => void } = $props();
 
@@ -53,6 +54,7 @@
 <ModesTab {store} />
 <VocabTab {store} />
 <HistoryTab />
+<StudioSection {store} />
 <HealthTab />
 <section class="panel">
   <div class="card-head">

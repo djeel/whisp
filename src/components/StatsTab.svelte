@@ -11,11 +11,18 @@
     minutes_saved: number;
   }
 
+  interface ExtStats {
+    per_day: Array<{ day: string; count: number; words: number }>;
+    top_modes: Array<{ mode: string; count: number }>;
+    streak_days: number;
+  }
   let { refreshKey = 0 }: { refreshKey?: number } = $props();
+
   let stats = $state<DictationStats | null>(null);
   let error = $state<string | null>(null);
-
+  let ext = $state<ExtStats | null>(null);
   let exporting = $state(false);
+
   function refresh(): void {
     invoke<DictationStats>("dictation_stats")
       .then((s) => {
@@ -25,6 +32,9 @@
       .catch(() => {
         error = "Statistiques indisponibles (backend en cours).";
       });
+    invoke<ExtStats>("history_ext_stats")
+      .then((s) => { ext = s; })
+      .catch(() => { ext = null; });
   }
 
   async function exportJson(): Promise<void> {
@@ -83,6 +93,11 @@
       <Button onclick={refresh}>Actualiser</Button>
       <Button onclick={exportJson} disabled={exporting} busy={exporting}>{exporting ? "Export…" : "Export JSON"}</Button>
     </div>
+    {#if ext}
+      <div class="row stats-foot">
+        <span class="field-hint">🔥 {ext.streak_days} j d'affilée · Top : {ext.top_modes.slice(0, 3).map((t) => `${t.mode} (${t.count})`).join(", ") || "—"}</span>
+      </div>
+    {/if}
   </div>
   {#if error}
     <p class="field-hint" role="alert">{error} — affichage des dernières données.</p>

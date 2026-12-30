@@ -12,6 +12,7 @@ mod audio;
 mod autostart;
 mod caelestia;
 mod config;
+mod hex;
 mod history;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod hotkeys;
@@ -259,6 +260,30 @@ fn is_transcribing(app: &tauri::AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+/// Mode effectif d'une dictée : mode courant, sauf si la fenêtre focus
+/// matche une règle par app (`hex.json` → `app_modes`). Règle inconnue =
+/// ignorée silencieusement (jamais d'échec de dictée pour un mapping).
+/// Zéro spawn quand aucune règle : `hyprctl` ne tourne jamais sur le
+/// chemin critique par défaut (cause de freeze quand le compositor pend).
+fn entry_mode_for_current(app: &tauri::AppHandle) -> modes::Mode {
+    let fallback = || modes::builtin_modes().into_iter().next().unwrap();
+    let current = app
+        .try_state::<AppState>()
+        .map(|s: State<'_, AppState>| current_mode_id(&s))
+        .unwrap_or_else(|| "message".to_string());
+    let has_rules = !hex::load_prefs().app_modes.is_empty();
+    if has_rules {
+        if let Some(class) = hex::active_app() {
+            if let Some(id) = hex::resolve_mode_for_app(&class) {
+                if let Some(m) = modes::get_mode(&id) {
+                    return m;
+                }
+            }
+        }
+    }
+    modes::get_mode(&current).unwrap_or_else(fallback)
+}
+
 /// Drain the session, transcribe -> refine -> history -> clipboard/paste.
 /// Take is done under the lock, `finish()` (100 ms sleep) outside it.
 async fn do_finish(app: tauri::AppHandle, entry_mode: modes::Mode) -> Result<StopResult, String> {
@@ -332,6 +357,9 @@ async fn finish_from_handle(
                     tx.text.clone()
                 }
             };
+            // Post-pass vocabulaire Hex (Normal/Strong) : restaure les termes
+            // exacts quand le STT a écrit un sosie connu.
+            let refined = modes::apply_vocabulary(&entry_mode, &refined);
             let wav = audio::encode_wav_16k_mono(&pcm);
             let entry = history::insert(&entry_mode.id, &tx.text, &refined, Some(&wav))?;
             let _ = entry;
@@ -1263,12 +1291,8 @@ fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn stop_recording(app: tauri::AppHandle) -> Result<StopResult, String> {
-    let mode_id = app
-        .try_state::<AppState>()
-        .map(|s: State<'_, AppState>| current_mode_id(&s))
-        .unwrap_or_else(|| "message".to_string());
-    let mode = modes::get_mode(&mode_id)
-        .unwrap_or_else(|| modes::builtin_modes().into_iter().next().unwrap());
+    let mode = entry_mode_for_current(&app);
+
     let t0 = std::time::Instant::now();
     let out = do_finish(app.clone(), mode.clone()).await;
     // Rapport santé (item 4) : durée du dernier pipeline, même en échec.
@@ -1354,8 +1378,112 @@ fn list_history(limit: Option<u32>) -> Result<Vec<history::HistoryEntry>, String
 }
 
 #[tauri::command]
+fn search_history(query: String) -> Result<Vec<history::HistoryEntry>, String> {
+    history::search(&query)
+}
+
+#[tauri::command]
 fn delete_history(id: String) -> Result<(), String> {
     history::delete(&id)
+}
+
+// --- Parité Hex : vocabulaire, historique, transcription fichier, réunions.
+
+#[tauri::command]
+fn vocab_import_csv(id: String, csv: String) -> Result<modes::Mode, String> {
+    modes::import_vocabulary_csv(&id, &csv)
+}
+
+#[tauri::command]
+fn vocab_export_csv(id: String) -> Result<String, String> {
+    let mode = modes::get_mode(&id).ok_or_else(|| format!("unknown mode '{id}'"))?;
+    Ok(modes::export_vocabulary_csv(&mode))
+}
+
+#[tauri::command]
+fn vocab_set_boost(id: String, boost: String) -> Result<modes::Mode, String> {
+    let mut mode = modes::get_mode(&id).ok_or_else(|| format!("unknown mode '{id}'"))?;
+    mode.vocab_boost = match boost.as_str() {
+        "off" => modes::VocabBoost::Off,
+        "light" => modes::VocabBoost::Light,
+        "normal" => modes::VocabBoost::Normal,
+        "strong" => modes::VocabBoost::Strong,
+        _ => return Err(format!("unknown boost '{boost}' (off|light|normal|strong)")),
+    };
+    modes::upsert_custom_mode(mode)
+}
+
+#[tauri::command]
+fn history_set_retention(retention: String) -> Result<hex::HexPrefs, String> {
+    let prefs = hex::set_retention(&retention)?;
+    apply_retention_now(&prefs)?;
+    Ok(prefs)
+}
+
+#[tauri::command]
+fn history_get_hex_prefs() -> hex::HexPrefs {
+    hex::load_prefs()
+}
+
+fn apply_retention_now(prefs: &hex::HexPrefs) -> Result<usize, String> {
+    match hex::retention_days(&prefs.history_retention) {
+        None => history::prune_before(0, true),
+        Some(0) => history::prune_before(i64::MAX, false),
+        Some(days) => {
+            let cutoff = chrono::Utc::now().timestamp() - days * 86_400;
+            history::prune_before(cutoff, true)
+        }
+    }
+}
+
+#[tauri::command]
+fn history_prune() -> Result<usize, String> {
+    let prefs = hex::load_prefs();
+    apply_retention_now(&prefs)
+}
+
+#[tauri::command]
+fn history_clear() -> Result<usize, String> {
+    history::clear_to_trash()
+}
+
+#[tauri::command]
+fn history_ext_stats() -> Result<history::HistoryExtStats, String> {
+    history::ext_stats()
+}
+
+#[tauri::command]
+async fn transcribe_file(
+    path: String,
+    mode: Option<String>,
+    language: Option<String>,
+) -> Result<String, String> {
+    let mode_id = mode.unwrap_or_else(|| "message".to_string());
+    let lang = language.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || hex::transcribe_file(&path, &mode_id, &lang))
+        .await
+        .map_err(|e| format!("transcribe task: {e}"))
+        .and_then(|inner| inner)
+}
+
+#[tauri::command]
+fn app_mode_set(app: String, mode: String) -> Result<hex::HexPrefs, String> {
+    hex::set_app_mode(&app, &mode)
+}
+
+#[tauri::command]
+fn app_mode_delete(app: String) -> Result<hex::HexPrefs, String> {
+    hex::delete_app_mode(&app)
+}
+
+#[tauri::command]
+fn active_app() -> Option<String> {
+    hex::active_app()
+}
+
+#[tauri::command]
+fn annotate(notes: Option<String>) -> Result<serde_json::Value, String> {
+    hex::annotate_bundle(notes.as_deref().unwrap_or(""))
 }
 
 #[tauri::command]
@@ -1394,6 +1522,7 @@ fn set_config(
     hotkey_toggle: Option<String>,
     hotkey_push_to_talk: Option<String>,
     hotkey_cycle_mode: Option<String>,
+    hotkey_paste_last: Option<String>,
     auto_stop: Option<bool>,
     auto_stop_silence_ms: Option<u64>,
 ) -> Result<(), String> {
@@ -1427,6 +1556,7 @@ fn set_config(
         hotkey_toggle,
         hotkey_push_to_talk,
         hotkey_cycle_mode,
+        hotkey_paste_last,
         auto_stop,
         auto_stop_silence_ms,
     )
@@ -1550,6 +1680,7 @@ fn agent_cancel(app: tauri::AppHandle) -> Result<(), String> {
 fn set_api_key(provider: String, key: String) -> Result<(), String> {
     match provider.as_str() {
         "fish_audio" => stt::set_fish_api_key(&key),
+        "cohere" => stt::set_cohere_api_key(&key),
         "claude_oauth" => llm::set_claude_oauth_token(&key),
         "anthropic" | "openai" | "google" | "openrouter" | "deepseek" | "qwen" | "moonshot" => {
             llm::set_cloud_key(&provider, &key)
@@ -1562,6 +1693,10 @@ fn set_api_key(provider: String, key: String) -> Result<(), String> {
 fn has_api_key(provider: String) -> bool {
     if provider == "claude" || provider == "claude_oauth" {
         return llm::claude_oauth_status();
+    }
+    if provider == "cohere" {
+        // Couvre keyring + secret-tool + fichier 600 (stt::cohere_api_key).
+        return stt::cohere_api_key().is_some();
     }
     if provider == "fish_audio" {
         // Couvre keyring + secret-tool + fichier 600 (stt::fish_api_key).
@@ -1938,25 +2073,7 @@ fn on_tray_event(app: &tauri::AppHandle, id: &str) {
             if busy {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let mode_id = app
-                        .try_state::<AppState>()
-                        .map(|s: State<'_, AppState>| current_mode_id(&s))
-                        .unwrap_or_else(|| "message".to_string());
-                    let mode = modes::get_mode(&mode_id).unwrap_or_else(|| {
-                        modes::builtin_modes()
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| modes::Mode {
-                                id: "message".to_string(),
-                                label: "Message".to_string(),
-                                preset: "message".to_string(),
-                                prompt: String::new(),
-                                stt: crate::modes::SttKind::Local,
-                                llm: crate::modes::LlmKind::OllamaLocal,
-                                language: "fr".to_string(),
-                                vocabulary: Vec::new(),
-                            })
-                    });
+                    let mode = entry_mode_for_current(&app);
                     if let Err(e) = do_finish(app.clone(), mode).await {
                         emit_state(&app, RecStatus::Error, Some(e));
                     }
@@ -2020,13 +2137,7 @@ fn register_hotkeys(app: &tauri::AppHandle) {
                     Some(hotkeys::HotkeyAction::PushToTalkReleased) => {
                         let app = (&*handler_app_cb).clone();
                         tauri::async_runtime::spawn(async move {
-                            let mode_id = app
-                                .try_state::<AppState>()
-                                .map(|s: State<'_, AppState>| current_mode_id(&s))
-                                .unwrap_or_else(|| "message".to_string());
-                            let mode = modes::get_mode(&mode_id).unwrap_or_else(|| {
-                                modes::builtin_modes().into_iter().next().unwrap()
-                            });
+                            let mode = entry_mode_for_current(&app);
                             if let Err(e) = do_finish(app.clone(), mode).await {
                                 emit_state(&app, RecStatus::Error, Some(e));
                             }
@@ -2034,6 +2145,26 @@ fn register_hotkeys(app: &tauri::AppHandle) {
                     }
                     Some(hotkeys::HotkeyAction::CycleMode) => {
                         on_tray_event(&handler_app_cb, "tray-cycle");
+                    }
+                    Some(hotkeys::HotkeyAction::PasteLast) => {
+                        // Re-colle la dernière dictée (Hex paste-last).
+                        // Synchrone et rapide : 1 lecture + paste.
+                        let app = (&*handler_app_cb).clone();
+                        tauri::async_runtime::spawn(async move {
+                            let latest = history::list(1).ok().and_then(|mut v| v.pop());
+                            match latest {
+                                Some(e) => {
+                                    if let Err(err) = repaste_inner(&app, &e.id) {
+                                        emit_state(&app, RecStatus::Error, Some(err));
+                                    }
+                                }
+                                None => emit_state(
+                                    &app,
+                                    RecStatus::Error,
+                                    Some("aucune dictée à re-coller".to_string()),
+                                ),
+                            }
+                        });
                     }
                     None => {}
                 }
@@ -2220,25 +2351,7 @@ fn handle_socket_cmd(app: &tauri::AppHandle, line: &str) -> String {
                 Some(h) => h,
                 None => return fail("not recording".to_string()),
             };
-            let mode_id = app
-                .try_state::<AppState>()
-                .map(|s: tauri::State<'_, AppState>| current_mode_id(&s))
-                .unwrap_or_else(|| "message".to_string());
-            let mode = modes::get_mode(&mode_id).unwrap_or_else(|| {
-                modes::builtin_modes()
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| modes::Mode {
-                        id: "message".to_string(),
-                        label: "Message".to_string(),
-                        preset: "message".to_string(),
-                        prompt: String::new(),
-                        stt: crate::modes::SttKind::Local,
-                        llm: crate::modes::LlmKind::OllamaLocal,
-                        language: "fr".to_string(),
-                        vocabulary: Vec::new(),
-                    })
-            });
+            let mode = entry_mode_for_current(&app);
             let app2 = app.clone();
             tauri::async_runtime::spawn(async move {
                 // Errors already surface via whisp://state Error inside; the
@@ -2340,6 +2453,7 @@ fn handle_socket_cmd(app: &tauri::AppHandle, line: &str) -> String {
                 str_field("hotkeyToggle"),
                 str_field("hotkeyPushToTalk"),
                 str_field("hotkeyCycleMode"),
+                str_field("hotkeyPasteLast"),
                 v.get("autoStop").and_then(|x| x.as_bool()),
                 v.get("autoStopSilenceMs").and_then(|x| x.as_u64()),
             ) {
@@ -2369,7 +2483,8 @@ fn handle_socket_cmd(app: &tauri::AppHandle, line: &str) -> String {
             let kind = match stt.as_str() {
                 "local" => modes::SttKind::Local,
                 "cloud_fish_audio" | "cloud" | "fish" => modes::SttKind::CloudFishAudio,
-                _ => return fail(format!("unknown stt '{stt}' (local|cloud_fish_audio)")),
+                "cloud_cohere" | "cohere" => modes::SttKind::CloudCohere,
+                _ => return fail(format!("unknown stt '{stt}' (local|cloud_fish_audio|cloud_cohere)")),
             };
             match modes::get_mode(&id) {
                 Some(mut m) => {
@@ -2383,9 +2498,112 @@ fn handle_socket_cmd(app: &tauri::AppHandle, line: &str) -> String {
             }
         }
         "history" => {
-            let limit = v.get("limit").and_then(|l| l.as_u64()).unwrap_or(10) as u32;
-            match history::list(limit.min(100)) {
-                Ok(h) => ok(serde_json::json!(h)),
+            // Hex `--grep` : `query` cherche dans le clair déchiffré.
+            if let Some(q) = v.get("query").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                match history::search(q) {
+                    Ok(h) => ok(serde_json::json!(h)),
+                    Err(e) => fail(e),
+                }
+            } else {
+                let limit = v.get("limit").and_then(|l| l.as_u64()).unwrap_or(10) as u32;
+                match history::list(limit.min(100)) {
+                    Ok(h) => ok(serde_json::json!(h)),
+                    Err(e) => fail(e),
+                }
+            }
+        }
+        "history_retention" => {
+            let retention = v.get("retention").and_then(|r| r.as_str()).unwrap_or("");
+            match hex::set_retention(retention) {
+                Ok(prefs) => match apply_retention_now(&prefs) {
+                    Ok(n) => ok(serde_json::json!({"retention": prefs.history_retention, "pruned": n})),
+                    Err(e) => fail(e),
+                },
+                Err(e) => fail(e),
+            }
+        }
+        "history_prune" => {
+            let prefs = hex::load_prefs();
+            match apply_retention_now(&prefs) {
+                Ok(n) => ok(serde_json::json!({"pruned": n})),
+                Err(e) => fail(e),
+            }
+        }
+        "history_clear" => match history::clear_to_trash() {
+            Ok(n) => ok(serde_json::json!({"cleared": n})),
+            Err(e) => fail(e),
+        },
+        "history_stats" => match history::ext_stats() {
+            Ok(s) => ok(serde_json::json!(s)),
+            Err(e) => fail(e),
+        },
+        "vocab_import" => {
+            let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            let csv = v.get("csv").and_then(|c| c.as_str()).unwrap_or("");
+            match modes::import_vocabulary_csv(id, csv) {
+                Ok(m) => ok(serde_json::json!({"id": m.id, "terms": m.vocabulary.len()})),
+                Err(e) => fail(e),
+            }
+        }
+        "vocab_export" => {
+            let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            match modes::get_mode(id) {
+                Some(m) => ok(serde_json::json!({"id": m.id, "csv": modes::export_vocabulary_csv(&m)})),
+                None => fail(format!("unknown mode '{id}'")),
+            }
+        }
+        "vocab_boost" => {
+            let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            let boost = v.get("boost").and_then(|b| b.as_str()).unwrap_or("");
+            let kind = match boost {
+                "off" => modes::VocabBoost::Off,
+                "light" => modes::VocabBoost::Light,
+                "normal" => modes::VocabBoost::Normal,
+                "strong" => modes::VocabBoost::Strong,
+                _ => return fail(format!("unknown boost '{boost}' (off|light|normal|strong)")),
+            };
+            match modes::get_mode(id) {
+                Some(mut m) => {
+                    m.vocab_boost = kind;
+                    match modes::upsert_custom_mode(m) {
+                        Ok(saved) => ok(serde_json::json!({"id": saved.id, "boost": boost})),
+                        Err(e) => fail(e),
+                    }
+                }
+                None => fail(format!("unknown mode '{id}'")),
+            }
+        }
+        "transcribe_file" => {
+            let path = v.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string();
+            let mode = v.get("mode").and_then(|m| m.as_str()).unwrap_or("message").to_string();
+            let language = v.get("language").and_then(|l| l.as_str()).unwrap_or("").to_string();
+            // Comme `chat` : bloquant sur le thread connexion (timeout 130 s).
+            match hex::transcribe_file(&path, &mode, &language) {
+                Ok(text) => ok(serde_json::json!({"text": text})),
+                Err(e) => fail(e),
+            }
+        }
+        "app_mode_set" => {
+            let app_name = v.get("app").and_then(|a| a.as_str()).unwrap_or("");
+            let mode = v.get("mode").and_then(|m| m.as_str()).unwrap_or("");
+            match hex::set_app_mode(app_name, mode) {
+                Ok(p) => ok(serde_json::json!(p)),
+                Err(e) => fail(e),
+            }
+        }
+        "app_mode_delete" => {
+            let app_name = v.get("app").and_then(|a| a.as_str()).unwrap_or("");
+            match hex::delete_app_mode(app_name) {
+                Ok(p) => ok(serde_json::json!(p)),
+                Err(e) => fail(e),
+            }
+        }
+        "app_modes" => ok(serde_json::json!(hex::load_prefs())),
+        "active_app" => ok(serde_json::json!({"app": hex::active_app()})),
+        "annotate" => {
+            let notes = v.get("notes").and_then(|n| n.as_str()).unwrap_or("");
+            match hex::annotate_bundle(notes) {
+                Ok(b) => ok(b),
                 Err(e) => fail(e),
             }
         }
@@ -2482,7 +2700,21 @@ pub fn run() {
             upsert_mode,
             delete_mode,
             list_history,
+            search_history,
             delete_history,
+            history_set_retention,
+            history_get_hex_prefs,
+            history_prune,
+            history_clear,
+            history_ext_stats,
+            vocab_import_csv,
+            vocab_export_csv,
+            vocab_set_boost,
+            transcribe_file,
+            app_mode_set,
+            app_mode_delete,
+            active_app,
+            annotate,
             repaste,
             undo_paste,
             health_report,

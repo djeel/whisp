@@ -31,7 +31,7 @@ pub struct ShortcutRow {
 /// Desktop only: global shortcuts need the desktop-only plugin.
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn all_shortcut_rows() -> Vec<ShortcutRow> {
-    let (toggle, ptt, cycle) = crate::hotkeys::current();
+    let (toggle, ptt, cycle, paste) = crate::hotkeys::current();
     vec![
         ShortcutRow {
             id: "toggle".to_string(),
@@ -56,6 +56,14 @@ pub fn all_shortcut_rows() -> Vec<ShortcutRow> {
             keys: crate::hotkeys::pretty(&cycle),
             editable: true,
             description: "Cycle Message → Mail → Voice → Agent".to_string(),
+        },
+        ShortcutRow {
+            id: "paste-last".to_string(),
+            label: "Re-coller".to_string(),
+            raw: paste.clone(),
+            keys: crate::hotkeys::pretty(&paste),
+            editable: true,
+            description: "Re-colle la dernière dictée au curseur (Hex)".to_string(),
         },
         ShortcutRow {
             id: "cancel".to_string(),
@@ -119,7 +127,7 @@ pub fn list_hotkeys() -> Vec<ShortcutRow> {
     all_shortcut_rows()
 }
 
-/// Change one global shortcut (`toggle` | `push-to-talk` | `cycle-mode`).
+/// Change one global shortcut (`toggle` | `push-to-talk` | `cycle-mode` | `paste-last`).
 /// Valide le format, persiste, désenregistre l'ancien + enregistre le
 /// nouveau sans redémarrage. Erreur = rien n'a changé (ancien toujours actif).
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
@@ -137,9 +145,10 @@ pub fn set_hotkey(app: tauri::AppHandle, id: String, keys: String) -> Result<Str
         "toggle" => crate::hotkeys::toggle_shortcut(),
         "push-to-talk" => crate::hotkeys::push_to_talk_shortcut(),
         "cycle-mode" => crate::hotkeys::cycle_mode_shortcut(),
+        "paste-last" => crate::hotkeys::paste_last_shortcut(),
         _ => {
             return Err(format!(
-                "unknown hotkey id '{id}' (toggle|push-to-talk|cycle-mode)"
+                "unknown hotkey id '{id}' (toggle|push-to-talk|cycle-mode|paste-last)"
             ))
         }
     };
@@ -154,15 +163,16 @@ pub fn set_hotkey(app: tauri::AppHandle, id: String, keys: String) -> Result<Str
         return Err(format!("{new_sc} refusé ({e}) — ancien conservé"));
     }
     // 4. Persiste via config::set (merge atomique, jamais de perte).
-    let (nt, np, nc) = match id.as_str() {
-        "toggle" => (Some(raw.clone()), None, None),
-        "push-to-talk" => (None, Some(raw.clone()), None),
-        _ => (None, None, Some(raw.clone())),
+    let (nt, np, nc, nl) = match id.as_str() {
+        "toggle" => (Some(raw.clone()), None, None, None),
+        "push-to-talk" => (None, Some(raw.clone()), None, None),
+        "cycle-mode" => (None, None, Some(raw.clone()), None),
+        _ => (None, None, None, Some(raw.clone())),
     };
     crate::config::set(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None, None, None, None, None, None, None, None, None, None, nt, np, nc, None,
-        None, // stop auto : inchangé par un rebind de raccourci
+        None, None, None, None, None, None, None, None, None, None, None, nt, np, nc, nl, None,
+        None, // auto_stop + silence : inchangés par un rebind de raccourci
     )?;
     Ok(format!("{} → {}", crate::hotkeys::pretty(&raw), raw))
 }
@@ -222,15 +232,17 @@ pub fn reset_hotkeys(app: tauri::AppHandle) -> Result<String, String> {
         Some(crate::hotkeys::DEFAULT_TOGGLE.to_string()),
         Some(crate::hotkeys::DEFAULT_PUSH_TO_TALK.to_string()),
         Some(crate::hotkeys::DEFAULT_CYCLE_MODE.to_string()),
+        Some(crate::hotkeys::DEFAULT_PASTE_LAST.to_string()),
         Some(true), // stop auto : défaut ON à la réinitialisation
         Some(1200), // silence : défaut 1200 ms
     )?;
     crate::hotkeys::register_all(&app)?;
     Ok(format!(
-        "défauts restaurés : {} / {} / {}",
+        "défauts restaurés : {} / {} / {} / {}",
         crate::hotkeys::pretty(crate::hotkeys::DEFAULT_TOGGLE),
         crate::hotkeys::pretty(crate::hotkeys::DEFAULT_PUSH_TO_TALK),
         crate::hotkeys::pretty(crate::hotkeys::DEFAULT_CYCLE_MODE),
+        crate::hotkeys::pretty(crate::hotkeys::DEFAULT_PASTE_LAST),
     ))
 }
 
